@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blink Web</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar" hidden>
+    <div class="brand">Blink <span>Web</span><em id="demo-badge" hidden>demo</em></div>
+    <nav>
+      <button data-view="cameras" class="tab active">Telecamere</button>
+      <button data-view="clips" class="tab">Clip</button>
+    </nav>
+    <button id="logout" class="ghost" title="Rimuove dal server l'accesso all'account Blink">Scollega Blink</button>
+    <button id="lock" class="ghost" hidden>Esci</button>
+  </header>
+
+  <main>
+    <!-- Accesso -->
+    <section id="view-login" class="center" hidden>
+      <form id="unlock-form" class="card form" hidden>
+        <h1>Blink Web</h1>
+        <p class="muted">Inserisci la password di questa app (non quella dell'account Blink).</p>
+        <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="primary">Entra</button>
+      </form>
+      <form id="login-form" class="card form" hidden>
+        <h1>Accedi a Blink</h1>
+        <p class="muted">Usa le stesse credenziali dell'app Blink. La password non viene salvata.</p>
+        <label>Email <input type="email" name="email" autocomplete="username" required></label>
+        <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="primary">Accedi</button>
+      </form>
+      <form id="twofa-form" class="card form" hidden>
+        <h1>Codice di verifica</h1>
+        <p class="muted">Blink ti ha inviato un codice via SMS o email. Inseriscilo qui.</p>
+        <label>Codice <input name="code" inputmode="numeric" autocomplete="one-time-code" required></label>
+        <button class="primary">Verifica</button>
+        <button type="button" id="twofa-back" class="ghost">Torna indietro</button>
+      </form>
+    </section>
+
+    <!-- Telecamere -->
+    <section id="view-cameras" hidden>
+      <div class="toolbar">
+        <h2>Telecamere</h2>
+        <button id="refresh-cams" class="ghost">Aggiorna</button>
+      </div>
+      <div id="networks"></div>
+    </section>
+
+    <!-- Clip -->
+    <section id="view-clips" hidden>
+      <div class="toolbar">
+        <h2>Clip</h2>
+        <select id="clip-camera" aria-label="Telecamera"></select>
+        <select id="clip-days" aria-label="Periodo">
+          <option value="1">Ultime 24 ore</option>
+          <option value="3">Ultimi 3 giorni</option>
+          <option value="7" selected>Ultimi 7 giorni</option>
+          <option value="30">Ultimi 30 giorni</option>
+          <option value="365">Ultimo anno</option>
+        </select>
+        <button id="refresh-clips" class="ghost">Aggiorna</button>
+        <span class="spacer"></span>
+        <button id="select-all" class="ghost">Seleziona tutte</button>
+        <button id="delete-selected" class="danger" disabled>Elimina selezionate</button>
+      </div>
+      <div id="clip-grid" class="grid"></div>
+    </section>
+  </main>
+
+  <!-- Riproduzione -->
+  <dialog id="player">
+    <div class="player-head">
+      <strong id="player-title"></strong>
+      <button id="player-close" class="ghost" aria-label="Chiudi">✕</button>
+    </div>
+    <video id="video" controls playsinline></video>
+    <div class="player-foot">
+      <span id="player-status" class="muted"></span>
+      <span class="spacer"></span>
+      <button id="player-restart" class="ghost" hidden>Riavvia diretta</button>
+      <a id="player-download" class="button ghost" hidden>Scarica</a>
+      <button id="player-delete" class="danger" hidden>Elimina</button>
+    </div>
+  </dialog>
+
+  <div id="toast" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

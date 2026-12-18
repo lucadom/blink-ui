@@ -1,0 +1,19 @@
+services:
+  blink-ui:
+    image: ghcr.io/lucadom/blink-ui:latest-dev
+    container_name: blink-ui
+    restart: unless-stopped
+    ports:
+      # Porta sull'host verso cui punta il reverse proxy (l'app nel container usa la 8765)
+      - "${BLINK_UI_PORT:-8765}:8765"
+    environment:
+      # Password per entrare nell'app (non quella dell'account Blink). Obbligatoria:
+      # il server tiene un'unica sessione Blink condivisa e senza password non parte.
+      BLINK_UI_PASSWORD: "${BLINK_UI_PASSWORD:?imposta BLINK_UI_PASSWORD}"
+    volumes:
+      # Token Blink, chiave delle sessioni e cache delle clip
+      - blink-ui-data:/data
+
+volumes:
+  blink-ui-data:
+    driver: local
