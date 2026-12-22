@@ -650,6 +650,14 @@ async def delete_usb_copies(body: Ids):
     return result
 
 
+@app.get("/cameras", include_in_schema=False)
+@app.get("/cameras/", include_in_schema=False)
+@app.get("/clips", include_in_schema=False)
+@app.get("/clips/", include_in_schema=False)
+async def app_page():
+    return FileResponse(ROOT / "static" / "index.html", media_type="text/html")
+
+
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="static")
 
 

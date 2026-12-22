@@ -1,4 +1,4 @@
-const CACHE = 'blink-web-shell-v1';
+const CACHE = 'blink-web-shell-v2';
 const SHELL = [
   '/', '/index.html', '/style.css', '/app.js', '/manifest.webmanifest',
   '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png',
@@ -17,7 +17,9 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
-  const navigation = event.request.mode === 'navigate';
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const navigation = event.request.mode === 'navigate'
+    && ['/', '/index.html', '/cameras', '/clips'].includes(path);
   if (!navigation && !SHELL.includes(url.pathname)) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);

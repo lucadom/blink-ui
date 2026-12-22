@@ -5,8 +5,32 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
+const viewPaths = { cameras: '/cameras', clips: '/clips' };
+const lastViewKey = 'blink-web-last-view';
+
+function isStandalone() {
+  return navigator.standalone === true
+    || (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
+}
+
+function savedView() {
+  try {
+    return localStorage.getItem(lastViewKey) === 'clips' ? 'clips' : 'cameras';
+  } catch (err) {
+    console.warn('Ultima pagina non disponibile:', err);
+    return 'cameras';
+  }
+}
+
+function viewFromLocation() {
+  const path = window.location.pathname.replace(/\/+$/, '') || '/';
+  if (path === viewPaths.clips) return 'clips';
+  if (path === viewPaths.cameras) return 'cameras';
+  return isStandalone() ? savedView() : 'cameras';
+}
+
 const state = {
-  view: 'cameras', overview: null, clips: [], selected: new Set(), current: null,
+  view: viewFromLocation(), overview: null, clips: [], selected: new Set(), current: null,
   frames: false, clipStatsReady: false, clipSources: {}, usbManifestErrors: null, passkeys: false, passkeyAvailable: false,
   clipsPageSize: 50, clipsVisible: 50,
 };
@@ -81,6 +105,7 @@ function clipDayKey(iso) {
 
 /** mode: 'unlock' (password dell'app), 'login' (account Blink) o 'twofa' (codice Blink). */
 function showLogin(mode = 'login') {
+  closeHeaderMenu();
   stopClipPolling();
   if (player.open) player.close();
   if ($('#passkeys-dialog').open) $('#passkeys-dialog').close();
@@ -264,6 +289,7 @@ $('#passkey-unlock').addEventListener('click', (e) => run(e.target, async () => 
 }));
 
 function showOffline() {
+  closeHeaderMenu();
   stopClipPolling();
   if (player.open) player.close();
   if ($('#passkeys-dialog').open) $('#passkeys-dialog').close();
@@ -278,13 +304,75 @@ $('#offline-retry').addEventListener('click', (e) => run(e.target, loadStatus));
 
 function setView(view) {
   state.view = view;
-  for (const tab of document.querySelectorAll('.tab')) tab.classList.toggle('active', tab.dataset.view === view);
+  try {
+    localStorage.setItem(lastViewKey, view);
+  } catch (err) {
+    console.warn('Impossibile salvare l\'ultima pagina:', err);
+  }
+  for (const tab of document.querySelectorAll('.tab')) {
+    const active = tab.dataset.view === view;
+    tab.classList.toggle('active', active);
+    if (active) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  }
+  $('#header-current-view').textContent = view === 'clips' ? 'Clip' : 'Telecamere';
+  $('#clip-controls-toggle').hidden = view !== 'clips';
   $('#view-cameras').hidden = view !== 'cameras';
   $('#view-clips').hidden = view !== 'clips';
   if (view === 'cameras') { stopClipPolling(); loadCameras(false); }
   else loadClips();
 }
-for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => setView(tab.dataset.view));
+function closeHeaderMenu(restoreFocus = false) {
+  const menu = $('#header-menu');
+  if (!menu.classList.contains('is-open')) return;
+  menu.classList.remove('is-open');
+  $('#mobile-menu-toggle').setAttribute('aria-expanded', 'false');
+  $('#mobile-menu-icon').textContent = '☰';
+  if (restoreFocus) $('#mobile-menu-toggle').focus();
+}
+
+$('#mobile-menu-toggle').addEventListener('click', () => {
+  if ($('#header-menu').classList.contains('is-open')) {
+    closeHeaderMenu();
+  } else {
+    $('#header-menu').classList.add('is-open');
+    $('#mobile-menu-toggle').setAttribute('aria-expanded', 'true');
+    $('#mobile-menu-icon').textContent = '✕';
+  }
+});
+$('#header-menu').addEventListener('click', (event) => {
+  if (event.target.closest('a, button')) closeHeaderMenu(true);
+});
+document.addEventListener('click', (event) => {
+  if (!$('#topbar').contains(event.target)) closeHeaderMenu();
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('#header-menu').classList.contains('is-open')) {
+    event.preventDefault();
+    closeHeaderMenu(true);
+  }
+});
+window.addEventListener('resize', () => {
+  if (window.innerWidth > 600) closeHeaderMenu();
+});
+$('#clip-controls-toggle').addEventListener('click', () => {
+  closeHeaderMenu();
+  const controls = $('#clip-controls');
+  controls.hidden = !controls.hidden;
+  $('#clip-controls-toggle').setAttribute('aria-expanded', String(!controls.hidden));
+});
+for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', (event) => {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const view = tab.dataset.view;
+  if (window.location.pathname !== viewPaths[view]) window.history.pushState(null, '', viewPaths[view]);
+  setView(view);
+});
+window.addEventListener('popstate', () => {
+  closeHeaderMenu();
+  state.view = viewFromLocation();
+  if (!$('#topbar').hidden) setView(state.view);
+});
 
 // ---------- telecamere ----------
 
@@ -767,14 +855,14 @@ function clipCard(clip) {
 
   const date = clipDate(clip.created_at);
   const name = date ? `${clip.camera} - ${clipTimeFormat.format(date)}` : clip.camera;
-  const card = el('div', { className: 'card clip' }, check, thumb,
+  const card = el('div', { className: 'card clip' }, check,
     el('div', { className: 'clip-body' },
       el('strong', { className: 'clip-name', textContent: name }),
       el('span', { className: 'pill clip-origin', textContent: clip.source === 'local'
         ? (clip.remote === false ? 'Solo copia locale' : clip.remote === null
           ? (state.clipSources.usb === 'loading' ? 'USB · Verifica in corso' : 'USB non verificabile')
           : clip.synced ? 'USB · Copia locale' : 'USB · Da sincronizzare')
-        : 'Cloud' })));
+        : 'Cloud' })), thumb);
   card.dataset.clipId = clip.id;
   card.classList.toggle('selected', check.checked);
   check.addEventListener('change', () => {
@@ -787,6 +875,11 @@ function clipCard(clip) {
 
 function updateSelection() {
   const n = state.selected.size;
+  $('#clip-selected-count').hidden = n === 0;
+  $('#clip-selected-count').textContent = String(n);
+  $('#clip-controls-toggle').setAttribute('aria-label', n
+    ? `Filtri, azioni e stato delle clip: ${n} selezionate`
+    : 'Filtri, azioni e stato delle clip');
   const selected = state.clips.filter((c) => state.selected.has(c.id));
   const btn = $('#delete-selected');
   btn.disabled = n === 0 || selected.some((c) => c.source === 'local' && c.remote !== true);
@@ -947,6 +1040,14 @@ player.addEventListener('close', () => { stopVideo(); state.current = null; });
 player.addEventListener('click', (e) => { if (e.target === player) player.close(); });
 
 // ---------- avvio ----------
+
+const initialPath = window.location.pathname;
+const canonicalPath = initialPath.replace(/\/+$/, '') || '/';
+if (initialPath !== canonicalPath && Object.values(viewPaths).includes(canonicalPath)) {
+  window.history.replaceState(null, '', `${canonicalPath}${window.location.search}${window.location.hash}`);
+} else if (isStandalone() && ['/', '/index.html'].includes(initialPath)) {
+  window.history.replaceState(null, '', `${viewPaths[state.view]}${window.location.search}${window.location.hash}`);
+}
 
 let installPrompt;
 window.addEventListener('beforeinstallprompt', (event) => {

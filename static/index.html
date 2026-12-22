@@ -9,19 +9,27 @@
   <title>Blink Web</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header id="topbar" hidden>
     <div class="brand">Blink <span>Web</span><em id="demo-badge" hidden>demo</em></div>
-    <nav>
-      <button data-view="cameras" class="tab active">Telecamere</button>
-      <button data-view="clips" class="tab">Clip</button>
-    </nav>
-    <button id="logout" class="ghost" title="Rimuove dal server l'accesso all'account Blink">Scollega Blink</button>
-    <button id="install-app" class="ghost" hidden>Installa app</button>
-    <button id="passkeys-settings" class="ghost" hidden>Passkey</button>
-    <button id="lock" class="ghost" hidden>Esci</button>
+    <span id="header-current-view" aria-hidden="true"></span>
+    <button id="clip-controls-toggle" type="button" class="ghost" hidden
+      aria-controls="clip-controls" aria-expanded="false" aria-label="Filtri, azioni e stato delle clip"
+      title="Filtri, azioni e stato delle clip"><span aria-hidden="true">⚙</span><span class="clip-controls-label"> Filtri e stato</span><span class="clip-controls-mobile-label"> Filtri</span><span id="clip-selected-count" class="clip-selected-count" hidden></span></button>
+    <button id="mobile-menu-toggle" type="button" class="ghost" aria-controls="header-menu"
+      aria-expanded="false" aria-label="Menu di navigazione"><span id="mobile-menu-icon" aria-hidden="true">☰</span></button>
+    <div id="header-menu">
+      <nav aria-label="Sezioni">
+        <a href="/cameras" data-view="cameras" class="tab active">Telecamere</a>
+        <a href="/clips" data-view="clips" class="tab">Clip</a>
+      </nav>
+      <button id="logout" class="ghost" title="Rimuove dal server l'accesso all'account Blink">Scollega Blink</button>
+      <button id="install-app" class="ghost" hidden>Installa app</button>
+      <button id="passkeys-settings" class="ghost" hidden>Passkey</button>
+      <button id="lock" class="ghost" hidden>Esci</button>
+    </div>
   </header>
 
   <main>
@@ -70,30 +78,32 @@
 
     <!-- Clip -->
     <section id="view-clips" hidden>
-      <div class="toolbar">
-        <h2>Clip</h2>
-        <select id="clip-camera" aria-label="Telecamera"></select>
-        <select id="clip-days" aria-label="Periodo">
-          <option value="1">Ultime 24 ore</option>
-          <option value="3">Ultimi 3 giorni</option>
-          <option value="7" selected>Ultimi 7 giorni</option>
-          <option value="30">Ultimi 30 giorni</option>
-          <option value="365">Ultimo anno</option>
-          <option value="0">Tutte</option>
-        </select>
-        <button id="refresh-clips" class="ghost">Aggiorna</button>
-        <span class="spacer"></span>
-        <button id="select-all" class="ghost">Seleziona clip mostrate</button>
-        <button id="select-all-filtered" class="ghost" hidden>Seleziona tutte le clip filtrate</button>
-        <button id="delete-selected" class="danger" disabled>Elimina da Blink</button>
-        <button id="delete-usb-selected" class="danger" disabled>Elimina USB e copie locali</button>
+      <div id="clip-controls" hidden>
+        <div class="toolbar">
+          <h2>Clip</h2>
+          <select id="clip-camera" aria-label="Telecamera"></select>
+          <select id="clip-days" aria-label="Periodo">
+            <option value="1">Ultime 24 ore</option>
+            <option value="3">Ultimi 3 giorni</option>
+            <option value="7" selected>Ultimi 7 giorni</option>
+            <option value="30">Ultimi 30 giorni</option>
+            <option value="365">Ultimo anno</option>
+            <option value="0">Tutte</option>
+          </select>
+          <button id="refresh-clips" class="ghost">Aggiorna</button>
+          <span class="spacer"></span>
+          <button id="select-all" class="ghost">Seleziona clip mostrate</button>
+          <button id="select-all-filtered" class="ghost" hidden>Seleziona tutte le clip filtrate</button>
+          <button id="delete-selected" class="danger" disabled>Elimina da Blink</button>
+          <button id="delete-usb-selected" class="danger" disabled>Elimina USB e copie locali</button>
+        </div>
+        <div id="sync-status" class="sync-status" role="status" aria-live="polite">
+          <span id="sync-message">Stato sincronizzazione USB…</span>
+          <progress id="sync-progress" aria-label="Avanzamento sincronizzazione USB" hidden></progress>
+        </div>
+        <div id="clip-source-status" class="muted" role="status" aria-live="polite"></div>
+        <div id="clip-stats" class="clip-stats" aria-live="polite">Caricamento statistiche…</div>
       </div>
-      <div id="sync-status" class="sync-status" role="status" aria-live="polite">
-        <span id="sync-message">Stato sincronizzazione USB…</span>
-        <progress id="sync-progress" aria-label="Avanzamento sincronizzazione USB" hidden></progress>
-      </div>
-      <div id="clip-source-status" class="muted" role="status" aria-live="polite"></div>
-      <div id="clip-stats" class="clip-stats" aria-live="polite">Caricamento statistiche…</div>
       <div id="clip-grid"></div>
       <div id="clip-more" class="clip-more" hidden>
         <span id="clip-more-count" class="muted"></span>
@@ -135,6 +145,6 @@
   </dialog>
 
   <div id="toast" hidden></div>
-  <script src="app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

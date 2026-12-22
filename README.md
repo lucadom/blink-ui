@@ -44,6 +44,9 @@ La pagina Clip mostra inizialmente 50 video e ne aggiunge altri scorrendo verso 
 basso. Il numero per caricamento si configura con `BLINK_UI_CLIPS_PAGE_SIZE`,
 un intero positivo; ad esempio `BLINK_UI_CLIPS_PAGE_SIZE=100 ./start.sh`.
 In Docker imposta la variabile nel file `.env` e ricrea il container.
+Le sezioni hanno indirizzi dedicati (`/cameras` e `/clips`), utilizzabili anche
+per ricaricare la pagina o navigare avanti e indietro nel browser. La PWA riapre
+l'ultima sezione visitata su quel dispositivo; i filtri vengono reimpostati.
 
 ## Hosting su un server (Docker)
 
