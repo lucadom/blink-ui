@@ -11,6 +11,7 @@ services:
       # il server tiene un'unica sessione Blink condivisa e senza password non parte.
       BLINK_UI_PASSWORD: "${BLINK_UI_PASSWORD:?imposta BLINK_UI_PASSWORD}"
       BLINK_UI_SYNC_INTERVAL: "${BLINK_UI_SYNC_INTERVAL:-15}"
+      BLINK_UI_CLIPS_PAGE_SIZE: "${BLINK_UI_CLIPS_PAGE_SIZE:-50}"
       BLINK_UI_WEBAUTHN_ORIGIN: "${BLINK_UI_WEBAUTHN_ORIGIN:-}"
     volumes:
       # Token Blink, chiave delle sessioni e cache delle clip

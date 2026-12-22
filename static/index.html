@@ -83,7 +83,8 @@
         </select>
         <button id="refresh-clips" class="ghost">Aggiorna</button>
         <span class="spacer"></span>
-        <button id="select-all" class="ghost">Seleziona tutte</button>
+        <button id="select-all" class="ghost">Seleziona clip mostrate</button>
+        <button id="select-all-filtered" class="ghost" hidden>Seleziona tutte le clip filtrate</button>
         <button id="delete-selected" class="danger" disabled>Elimina da Blink</button>
         <button id="delete-usb-selected" class="danger" disabled>Elimina USB e copie locali</button>
       </div>
@@ -94,6 +95,10 @@
       <div id="clip-source-status" class="muted" role="status" aria-live="polite"></div>
       <div id="clip-stats" class="clip-stats" aria-live="polite">Caricamento statistiche…</div>
       <div id="clip-grid"></div>
+      <div id="clip-more" class="clip-more" hidden>
+        <span id="clip-more-count" class="muted"></span>
+        <button id="load-more-clips" class="ghost">Carica altre clip</button>
+      </div>
     </section>
   </main>
 

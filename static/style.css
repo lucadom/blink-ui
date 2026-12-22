@@ -90,6 +90,9 @@ button.ghost, .button.ghost { background: transparent; }
 
 .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
 #clip-grid { display: grid; gap: 12px; }
+.clip-day { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; padding-top: 8px; }
+.clip-day-count { font-size: 13px; }
+.clip-more { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; padding: 18px 0; }
 
 .cam, .clip { overflow: hidden; }
 .thumb {
@@ -130,8 +133,10 @@ button.ghost, .button.ghost { background: transparent; }
   position: absolute; inset: 0; display: grid; place-items: center; padding: 8px;
   background: rgba(0, 0, 0, .6); color: var(--muted); pointer-events: none;
 }
-.clip-body { width: 200px; flex: none; display: grid; gap: 5px; justify-items: start; font-size: 13px; }
+.clip-body { width: min(320px, 40%); flex: none; display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .clip-body strong { font-size: 14px; }
+.clip-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.clip-origin { flex: none; max-width: 50%; text-align: right; }
 
 .empty { padding: 50px 0; text-align: center; color: var(--muted); grid-column: 1 / -1; }
 
@@ -162,5 +167,5 @@ dialog::backdrop { background: rgba(0, 0, 0, .7); }
     scrollbar-width: thin;
   }
   .clip-frames.has-frames img { scroll-snap-align: start; }
-  .clip-body { width: auto; margin-left: 30px; }
+  .clip-body { width: calc(100% - 30px); margin-left: 30px; }
 }

@@ -40,6 +40,11 @@ BLINK_UI_SYNC_INTERVAL=30 ./start.sh
 
 Le clip USB restano comunque visibili e possono essere scaricate aprendole.
 
+La pagina Clip mostra inizialmente 50 video e ne aggiunge altri scorrendo verso il
+basso. Il numero per caricamento si configura con `BLINK_UI_CLIPS_PAGE_SIZE`,
+un intero positivo; ad esempio `BLINK_UI_CLIPS_PAGE_SIZE=100 ./start.sh`.
+In Docker imposta la variabile nel file `.env` e ricrea il container.
+
 ## Hosting su un server (Docker)
 
 A ogni push su `main` la GitHub Action `.github/workflows/docker.yml` pubblica l'immagine
@@ -136,6 +141,10 @@ mantenere le registrazioni.
   durante il job, senza ricaricare la pagina. L'archivio locale viene mostrato subito,
   mentre gli elenchi cloud e USB vengono aggiornati separatamente in background.
   I conteggi sono indicati come parziali finché tutte le fonti non hanno risposto.
+  La selezione riguarda prima le clip mostrate; un secondo pulsante permette di
+  selezionare esplicitamente tutte quelle corrispondenti ai filtri.
+  La paginazione alleggerisce la pagina, ma per calcolare i totali il server
+  continua a leggere i metadati delle clip filtrate.
   I conteggi cloud/USB e lo spazio occupato
   si riferiscono alle clip caricate con i filtri selezionati; per il cloud vengono
   richieste fino a 19 pagine a Blink. Lo spazio comprende video, anteprime e metadati

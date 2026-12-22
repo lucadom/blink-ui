@@ -3,7 +3,8 @@
 Avvio:  .venv\\Scripts\\python server.py [--host 127.0.0.1] [--port 8765] [--open] [--demo]
 Ambiente: BLINK_UI_PASSWORD, BLINK_UI_HOST, BLINK_UI_PORT, BLINK_UI_DATA,
 BLINK_UI_SYNC_INTERVAL (minuti, 0 disabilita la sincronizzazione automatica),
-BLINK_UI_WEBAUTHN_ORIGIN (origine HTTPS dell'app)
+BLINK_UI_WEBAUTHN_ORIGIN (origine HTTPS dell'app),
+BLINK_UI_CLIPS_PAGE_SIZE (numero di clip mostrate per volta)
 """
 
 import argparse
@@ -75,6 +76,19 @@ def sync_interval_minutes() -> int:
     return minutes
 
 
+def clips_page_size() -> int:
+    value = os.environ.get("BLINK_UI_CLIPS_PAGE_SIZE", "50")
+    try:
+        if not re.fullmatch(r"[0-9]+", value):
+            raise ValueError
+        size = int(value)
+        if not 1 <= size <= 9007199254740991:
+            raise ValueError
+    except ValueError:
+        raise ValueError("BLINK_UI_CLIPS_PAGE_SIZE deve essere un numero intero positivo.") from None
+    return size
+
+
 async def sync_loop(interval_minutes: int):
     while True:
         started = time.monotonic()
@@ -130,6 +144,7 @@ def authed(request: Request) -> bool:
 async def lifespan(app: FastAPI):
     global backend, session_key, archive, sync_progress, passkeys
     interval_minutes = sync_interval_minutes()
+    clips_page_size()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if PASSWORD:
         key_file = DATA_DIR / "session.key"
@@ -251,6 +266,7 @@ async def status(request: Request):
         "live": bool(FFMPEG),
         "frames": bool(FFMPEG and archive.ffprobe),
         "passkeys": bool(passkeys),
+        "clips_page_size": clips_page_size(),
     }
 
 

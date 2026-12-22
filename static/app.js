@@ -8,6 +8,7 @@ const el = (tag, props = {}, ...children) => {
 const state = {
   view: 'cameras', overview: null, clips: [], selected: new Set(), current: null,
   frames: false, clipStatsReady: false, clipSources: {}, usbManifestErrors: null, passkeys: false, passkeyAvailable: false,
+  clipsPageSize: 50, clipsVisible: 50,
 };
 
 // ---------- utilità ----------
@@ -61,6 +62,20 @@ async function run(button, action) {
 const fmtDate = (iso) => iso
   ? new Date(iso).toLocaleString('it-IT', { dateStyle: 'medium', timeStyle: 'medium' })
   : '';
+const clipDateFormat = new Intl.DateTimeFormat('it-IT', { dateStyle: 'full' });
+const clipTimeFormat = new Intl.DateTimeFormat('it-IT', {
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+});
+
+function clipDate(iso) {
+  const date = iso ? new Date(iso) : null;
+  return date && !Number.isNaN(date.getTime()) ? date : null;
+}
+
+function clipDayKey(iso) {
+  const date = clipDate(iso);
+  return date ? `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}` : '';
+}
 
 // ---------- accesso ----------
 
@@ -80,6 +95,7 @@ function showLogin(mode = 'login') {
 async function loadStatus() {
   const status = await api('/api/status');
   state.frames = status.frames;
+  if (status.clips_page_size !== undefined) state.clipsPageSize = status.clips_page_size;
   state.passkeys = !!status.passkeys;
   state.passkeyAvailable = await platformPasskeyAvailable();
   $('#passkey-unlock').hidden = !state.passkeys || !state.passkeyAvailable;
@@ -347,10 +363,12 @@ $('#refresh-cams').addEventListener('click', (e) => run(e.target, () => loadCame
 
 let clipLoadVersion = 0;
 let syncTimer;
+let clipObserver;
 
 function stopClipPolling() {
   clipLoadVersion++;
   clearTimeout(syncTimer);
+  clipObserver?.disconnect();
 }
 
 function renderSyncProgress(sync) {
@@ -359,7 +377,10 @@ function renderSyncProgress(sync) {
   const manifestErrors = typeof sync.usb_manifest_errors === 'number' ? sync.usb_manifest_errors : null;
   if (state.usbManifestErrors !== manifestErrors) {
     state.usbManifestErrors = manifestErrors;
-    if (state.clipStatsReady) renderClipStats();
+    if (state.clipStatsReady) {
+      renderClipStats();
+      updateClipDayCounts();
+    }
   }
   bar.hidden = !sync.running;
   if (!sync.enabled) {
@@ -423,7 +444,11 @@ function applyClipChanges(changes) {
     }
   }
   if (!changed.size && !structureChanged) return;
-  state.clips = [...clips.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  state.clips = [...clips.values()].sort((a, b) => {
+    const first = clipDate(a.created_at)?.getTime() ?? -Infinity;
+    const second = clipDate(b.created_at)?.getTime() ?? -Infinity;
+    return second === first ? 0 : second > first ? 1 : -1;
+  });
   if (structureChanged) {
     renderCameraFilter();
     renderClips();
@@ -489,11 +514,14 @@ async function loadClips() {
   const days = $('#clip-days').value;
   state.clips = [];
   state.selected.clear();
+  state.clipsVisible = state.clipsPageSize;
   state.clipStatsReady = false;
   state.clipSources = { local: 'loading', cloud: 'loading', usb: 'loading' };
   renderClipSourceStatus();
   $('#clip-stats').textContent = 'Caricamento statistiche…';
+  $('#clip-more').hidden = true;
   grid.replaceChildren(el('div', { className: 'empty', textContent: 'Caricamento clip…' }));
+  updateSelection();
   const pending = { buffering: true, changes: [] };
   let localBaseline = null;
   let expectedInstance = null;
@@ -583,7 +611,6 @@ const visibleClips = () => {
   const cam = $('#clip-camera').value;
   return state.clips.filter((c) => !cam || c.camera === cam);
 };
-
 function formatBytes(bytes) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let unit = 0;
@@ -609,22 +636,25 @@ function renderClipStats() {
   const bytes = clips.reduce((sum, c) => sum + (Number.isFinite(c.local_bytes) ? c.local_bytes : 0), 0);
   const root = $('#clip-stats');
   root.replaceChildren(
-    el('span', { textContent: 'Clip caricate (filtri attivi):' }),
+    el('span', { textContent: 'Totale clip (filtri attivi):' }),
     el('span', {}, `Online: ${onlinePartial ? 'almeno ' : ''}`, el('strong', { textContent: String(cloud.length + onlineUsb) }),
       ` (cloud ${cloud.length}, USB ${onlineUsb})${onlinePartial ? ` · USB non verificabili${unknownUsb ? `: ${unknownUsb}` : ''}` : ''}`),
     el('span', {}, 'Scaricate: ', el('strong', { textContent: String(cloudDownloaded + usbDownloaded) }),
       ` (cloud ${cloudDownloaded}, USB ${usbDownloaded})${partial ? ' · dati parziali' : ''}`),
     el('span', { title: 'Dimensione dei file completati: video, anteprime e metadati delle clip filtrate.' },
       'Spazio locale: ', el('strong', { textContent: formatBytes(bytes) }), partial ? ' (parziale)' : ''),
+    el('span', { textContent: 'Cloud: fino a 19 pagine Blink.' }),
   );
 }
 
 function renderClips() {
   const grid = $('#clip-grid');
-  const clips = visibleClips();
+  const filtered = visibleClips();
+  const clips = filtered.slice(0, state.clipsVisible);
+  const counts = clipDayCounts(filtered);
   const positions = new Map([...grid.querySelectorAll('.clip')].map((card) =>
     [card.dataset.clipId, card.querySelector('.clip-frames').scrollLeft]));
-  grid.replaceChildren(...clips.map(clipCard));
+  grid.replaceChildren(...clipNodes(clips, counts));
   for (const card of grid.querySelectorAll('.clip')) {
     card.querySelector('.clip-frames').scrollLeft = positions.get(card.dataset.clipId) || 0;
   }
@@ -636,6 +666,77 @@ function renderClips() {
   }
   updateSelection();
   renderClipStats();
+  updateClipMore();
+}
+
+function clipDayCounts(clips) {
+  const counts = new Map();
+  for (const clip of clips) {
+    const key = clipDayKey(clip.created_at);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return counts;
+}
+
+function dayCountText(count) {
+  const partial = Object.values(state.clipSources).some((status) => status !== 'done')
+    || state.usbManifestErrors > 0;
+  return `${partial ? 'almeno ' : ''}${count} clip`;
+}
+
+function updateClipDayCounts() {
+  const counts = clipDayCounts(visibleClips());
+  for (const heading of $('#clip-grid').querySelectorAll('.clip-day')) {
+    heading.querySelector('.clip-day-count').textContent = dayCountText(counts.get(heading.dataset.day) || 0);
+  }
+}
+
+function clipNodes(clips, counts, previousDay = null) {
+  const nodes = [];
+  for (const clip of clips) {
+    const key = clipDayKey(clip.created_at);
+    if (key !== previousDay) {
+      const date = clipDate(clip.created_at);
+      const heading = el('div', { className: 'clip-day' },
+        el('h3', { textContent: date ? clipDateFormat.format(date) : 'Data non disponibile' }),
+        el('span', { className: 'clip-day-count muted', textContent: dayCountText(counts.get(key)) }));
+      heading.dataset.day = key;
+      nodes.push(heading);
+      previousDay = key;
+    }
+    nodes.push(clipCard(clip));
+  }
+  return nodes;
+}
+
+function updateClipMore() {
+  const count = visibleClips().length;
+  const shown = Math.min(state.clipsVisible, count);
+  const more = $('#clip-more');
+  more.hidden = shown >= count;
+  $('#clip-more-count').textContent = `Mostrate ${shown} di ${count} clip`;
+  if (!clipObserver && 'IntersectionObserver' in window) {
+    clipObserver = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting) && state.view === 'clips' && !more.hidden) {
+        loadMoreClips();
+      }
+    }, { rootMargin: '200px' });
+  }
+  if (clipObserver) {
+    clipObserver.disconnect();
+    if (!more.hidden && state.view === 'clips') clipObserver.observe(more);
+  }
+}
+
+function loadMoreClips() {
+  const clips = visibleClips();
+  const shown = Math.min(state.clipsVisible, clips.length);
+  if (shown >= clips.length) return;
+  state.clipsVisible = Math.min(shown + state.clipsPageSize, clips.length);
+  const previousDay = shown ? clipDayKey(clips[shown - 1].created_at) : null;
+  $('#clip-grid').append(...clipNodes(clips.slice(shown, state.clipsVisible), clipDayCounts(clips), previousDay));
+  updateSelection();
+  updateClipMore();
 }
 
 function clipCard(clip) {
@@ -664,11 +765,12 @@ function clipCard(clip) {
   }
   thumb.addEventListener('click', () => openClip(clip));
 
+  const date = clipDate(clip.created_at);
+  const name = date ? `${clip.camera} - ${clipTimeFormat.format(date)}` : clip.camera;
   const card = el('div', { className: 'card clip' }, check, thumb,
     el('div', { className: 'clip-body' },
-      el('strong', { textContent: clip.camera }),
-      el('span', { className: 'muted', textContent: fmtDate(clip.created_at) }),
-      el('span', { className: 'pill', textContent: clip.source === 'local'
+      el('strong', { className: 'clip-name', textContent: name }),
+      el('span', { className: 'pill clip-origin', textContent: clip.source === 'local'
         ? (clip.remote === false ? 'Solo copia locale' : clip.remote === null
           ? (state.clipSources.usb === 'loading' ? 'USB · Verifica in corso' : 'USB non verificabile')
           : clip.synced ? 'USB · Copia locale' : 'USB · Da sincronizzare')
@@ -688,12 +790,21 @@ function updateSelection() {
   const selected = state.clips.filter((c) => state.selected.has(c.id));
   const btn = $('#delete-selected');
   btn.disabled = n === 0 || selected.some((c) => c.source === 'local' && c.remote !== true);
+  btn.textContent = n ? `Elimina da Blink (${n})` : 'Elimina da Blink';
   const usbBtn = $('#delete-usb-selected');
   usbBtn.disabled = n === 0 || selected.some((c) => c.source !== 'local');
   usbBtn.textContent = n ? `Elimina USB e copie locali (${n})` : 'Elimina USB e copie locali';
   const visible = visibleClips();
-  $('#select-all').textContent = visible.length && visible.every((c) => state.selected.has(c.id))
-    ? 'Deseleziona tutte' : 'Seleziona tutte';
+  const displayed = visible.slice(0, state.clipsVisible);
+  const allDisplayed = displayed.length && displayed.every((c) => state.selected.has(c.id));
+  const allFiltered = visible.length && visible.every((c) => state.selected.has(c.id));
+  $('#select-all').disabled = !displayed.length;
+  $('#select-all').textContent = allDisplayed
+    ? (allFiltered ? 'Deseleziona tutte' : 'Deseleziona clip mostrate') : 'Seleziona clip mostrate';
+  const selectFiltered = $('#select-all-filtered');
+  selectFiltered.hidden = !allDisplayed || allFiltered || visible.length <= displayed.length
+    || Object.values(state.clipSources).includes('loading');
+  selectFiltered.textContent = `Seleziona tutte le ${visible.length} clip filtrate disponibili`;
 }
 
 async function deleteUsbCopies(ids) {
@@ -726,15 +837,26 @@ async function deleteClips(ids) {
   return result.failed.length === 0;
 }
 
-$('#clip-camera').addEventListener('change', () => { state.selected.clear(); renderClips(); });
+$('#clip-camera').addEventListener('change', () => {
+  state.selected.clear();
+  state.clipsVisible = state.clipsPageSize;
+  renderClips();
+});
 $('#clip-days').addEventListener('change', loadClips);
 $('#refresh-clips').addEventListener('click', loadClips);
 $('#select-all').addEventListener('click', () => {
   const visible = visibleClips();
-  const all = visible.every((c) => state.selected.has(c.id));
-  for (const c of visible) all ? state.selected.delete(c.id) : state.selected.add(c.id);
+  const displayed = visible.slice(0, state.clipsVisible);
+  const all = displayed.length && displayed.every((c) => state.selected.has(c.id));
+  const targets = all && visible.every((c) => state.selected.has(c.id)) ? visible : displayed;
+  for (const c of targets) all ? state.selected.delete(c.id) : state.selected.add(c.id);
   renderClips();
 });
+$('#select-all-filtered').addEventListener('click', () => {
+  for (const clip of visibleClips()) state.selected.add(clip.id);
+  renderClips();
+});
+$('#load-more-clips').addEventListener('click', loadMoreClips);
 $('#delete-selected').addEventListener('click', async (e) => {
   await run(e.target, () => deleteClips([...state.selected]));
   updateSelection();
