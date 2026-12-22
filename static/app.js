@@ -5,7 +5,10 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
-const state = { view: 'cameras', overview: null, clips: [], selected: new Set(), current: null };
+const state = {
+  view: 'cameras', overview: null, clips: [], selected: new Set(), current: null,
+  frames: false, clipStatsReady: false, clipSources: {}, usbManifestErrors: null, passkeys: false, passkeyAvailable: false,
+};
 
 // ---------- utilità ----------
 
@@ -16,7 +19,10 @@ async function api(path, body) {
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  const isAuthCall = ['/api/login', '/api/2fa', '/api/unlock'].includes(path);
+  const isAuthCall = [
+    '/api/login', '/api/2fa', '/api/unlock', '/api/passkeys/auth/options',
+    '/api/passkeys/auth/verify', '/api/passkeys/register/options', '/api/passkeys/delete',
+  ].includes(path);
   if (res.status === 401 && data.locked) {
     showLogin('unlock');
     throw new Error('Sessione scaduta: inserisci la password dell\'app.');
@@ -60,7 +66,10 @@ const fmtDate = (iso) => iso
 
 /** mode: 'unlock' (password dell'app), 'login' (account Blink) o 'twofa' (codice Blink). */
 function showLogin(mode = 'login') {
+  stopClipPolling();
   if (player.open) player.close();
+  if ($('#passkeys-dialog').open) $('#passkeys-dialog').close();
+  $('#view-offline').hidden = true;
   $('#topbar').hidden = true;
   for (const v of ['cameras', 'clips']) $(`#view-${v}`).hidden = true;
   $('#view-login').hidden = false;
@@ -70,18 +79,29 @@ function showLogin(mode = 'login') {
 
 async function loadStatus() {
   const status = await api('/api/status');
+  state.frames = status.frames;
+  state.passkeys = !!status.passkeys;
+  state.passkeyAvailable = await platformPasskeyAvailable();
+  $('#passkey-unlock').hidden = !state.passkeys || !state.passkeyAvailable;
+  $('#passkeys-settings').hidden = !state.passkeys;
+  $('#passkeys-login').hidden = !state.passkeys || status.locked;
   $('#demo-badge').hidden = !status.demo;
   $('#lock').hidden = !status.protected;
-  afterAuth(status);
+  await afterAuth(status);
 }
 
 function showApp() {
+  $('#view-offline').hidden = true;
   $('#view-login').hidden = true;
   $('#topbar').hidden = false;
   setView(state.view);
 }
 
 async function afterAuth(result) {
+  if (result.state === 'ready' && result.frames === undefined) {
+    const status = await api('/api/status');
+    state.frames = status.frames;
+  }
   if (result.locked) showLogin('unlock');
   else if (result.state === 'ready') showApp();
   else showLogin(result.state === 'need_2fa' ? 'twofa' : 'login');
@@ -105,7 +125,7 @@ $('#login-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const form = new FormData(e.target);
   run(e.target.querySelector('button'), async () => {
-    afterAuth(await api('/api/login', { email: form.get('email'), password: form.get('password') }));
+    await afterAuth(await api('/api/login', { email: form.get('email'), password: form.get('password') }));
     e.target.password.value = '';
   });
 });
@@ -113,7 +133,7 @@ $('#login-form').addEventListener('submit', (e) => {
 $('#twofa-form').addEventListener('submit', (e) => {
   e.preventDefault();
   run(e.target.querySelector('button.primary'), async () => {
-    afterAuth(await api('/api/2fa', { code: e.target.code.value }));
+    await afterAuth(await api('/api/2fa', { code: e.target.code.value }));
     e.target.code.value = '';
   });
 });
@@ -125,6 +145,119 @@ $('#logout').addEventListener('click', (e) => run(e.target, async () => {
   showLogin('login');
 }));
 
+async function platformPasskeyAvailable() {
+  if (!state.passkeys || !window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) return false;
+  if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return true;
+  try {
+    return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch (err) {
+    console.warn('Verifica disponibilità passkey non riuscita:', err);
+    return false;
+  }
+}
+
+function fromBase64url(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(base64 + '='.repeat((4 - base64.length % 4) % 4)), (c) => c.charCodeAt(0));
+}
+
+function toBase64url(value) {
+  let binary = '';
+  for (const byte of new Uint8Array(value)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function passkeyOptions(options, registration) {
+  options.challenge = fromBase64url(options.challenge);
+  if (registration) options.user.id = fromBase64url(options.user.id);
+  for (const key of ['allowCredentials', 'excludeCredentials']) {
+    if (options[key]) options[key] = options[key].map((item) => ({ ...item, id: fromBase64url(item.id) }));
+  }
+  return options;
+}
+
+function passkeyCredential(credential, registration) {
+  const response = { clientDataJSON: toBase64url(credential.response.clientDataJSON) };
+  if (registration) {
+    response.attestationObject = toBase64url(credential.response.attestationObject);
+    if (credential.response.getTransports) response.transports = credential.response.getTransports();
+  } else {
+    response.authenticatorData = toBase64url(credential.response.authenticatorData);
+    response.signature = toBase64url(credential.response.signature);
+    response.userHandle = credential.response.userHandle ? toBase64url(credential.response.userHandle) : null;
+  }
+  return { id: credential.id, rawId: toBase64url(credential.rawId), type: credential.type, response };
+}
+
+async function refreshPasskeys() {
+  const result = await api('/api/passkeys');
+  const root = $('#passkeys-list');
+  root.replaceChildren();
+  if (!result.credentials.length) {
+    root.append(el('span', { className: 'muted', textContent: 'Nessuna passkey registrata.' }));
+  }
+  for (const credential of result.credentials) {
+    const remove = el('button', { type: 'button', className: 'danger', textContent: 'Rimuovi' });
+    remove.addEventListener('click', () => run(remove, async () => {
+      const password = $('#passkey-password').value;
+      if (!password) throw new Error('Inserisci la password dell\'app.');
+      if (!confirm(`Rimuovere la passkey "${credential.name}"?`)) return;
+      await api('/api/passkeys/delete', { id: credential.id, password });
+      $('#passkey-password').value = '';
+      await refreshPasskeys();
+      toast('Passkey rimossa.');
+    }));
+    root.append(el('div', { className: 'passkey-row' },
+      el('span', { textContent: `${credential.name} · ${fmtDate(credential.created_at)}` }), remove));
+  }
+}
+
+async function openPasskeys() {
+  $('#passkey-password').value = '';
+  $('#passkey-register').disabled = !state.passkeyAvailable;
+  $('#passkey-unsupported').hidden = state.passkeyAvailable;
+  await refreshPasskeys();
+  if (!$('#passkeys-dialog').open) $('#passkeys-dialog').showModal();
+}
+
+for (const id of ['passkeys-settings', 'passkeys-login']) {
+  $(`#${id}`).addEventListener('click', (e) => run(e.target, openPasskeys));
+}
+$('#passkeys-close').addEventListener('click', () => $('#passkeys-dialog').close());
+$('#passkeys-dialog').addEventListener('close', () => { $('#passkey-password').value = ''; });
+
+$('#passkey-register').addEventListener('click', (e) => run(e.target, async () => {
+  const password = $('#passkey-password').value;
+  const name = $('#passkey-name').value.trim();
+  if (!password || !name) throw new Error('Inserisci il nome del dispositivo e la password dell\'app.');
+  const options = await api('/api/passkeys/register/options', { password, name });
+  $('#passkey-password').value = '';
+  const credential = await navigator.credentials.create({ publicKey: passkeyOptions(options, true) });
+  if (!credential) throw new Error('Registrazione passkey annullata.');
+  await api('/api/passkeys/register/verify', { credential: passkeyCredential(credential, true) });
+  await refreshPasskeys();
+  toast('Passkey attivata.');
+}));
+
+$('#passkey-unlock').addEventListener('click', (e) => run(e.target, async () => {
+  const options = await api('/api/passkeys/auth/options', {});
+  const credential = await navigator.credentials.get({ publicKey: passkeyOptions(options, false) });
+  if (!credential) throw new Error('Sblocco con passkey annullato.');
+  await api('/api/passkeys/auth/verify', { credential: passkeyCredential(credential, false) });
+  await loadStatus();
+}));
+
+function showOffline() {
+  stopClipPolling();
+  if (player.open) player.close();
+  if ($('#passkeys-dialog').open) $('#passkeys-dialog').close();
+  $('#topbar').hidden = true;
+  for (const id of ['view-login', 'view-cameras', 'view-clips']) $(`#${id}`).hidden = true;
+  $('#view-offline').hidden = false;
+}
+
+$('#offline-retry').addEventListener('click', (e) => run(e.target, loadStatus));
+
 // ---------- navigazione ----------
 
 function setView(view) {
@@ -132,7 +265,7 @@ function setView(view) {
   for (const tab of document.querySelectorAll('.tab')) tab.classList.toggle('active', tab.dataset.view === view);
   $('#view-cameras').hidden = view !== 'cameras';
   $('#view-clips').hidden = view !== 'clips';
-  if (view === 'cameras') loadCameras(false);
+  if (view === 'cameras') { stopClipPolling(); loadCameras(false); }
   else loadClips();
 }
 for (const tab of document.querySelectorAll('.tab')) tab.addEventListener('click', () => setView(tab.dataset.view));
@@ -212,6 +345,134 @@ $('#refresh-cams').addEventListener('click', (e) => run(e.target, () => loadCame
 
 // ---------- clip ----------
 
+let clipLoadVersion = 0;
+let syncTimer;
+
+function stopClipPolling() {
+  clipLoadVersion++;
+  clearTimeout(syncTimer);
+}
+
+function renderSyncProgress(sync) {
+  const message = $('#sync-message');
+  const bar = $('#sync-progress');
+  const manifestErrors = typeof sync.usb_manifest_errors === 'number' ? sync.usb_manifest_errors : null;
+  if (state.usbManifestErrors !== manifestErrors) {
+    state.usbManifestErrors = manifestErrors;
+    if (state.clipStatsReady) renderClipStats();
+  }
+  bar.hidden = !sync.running;
+  if (!sync.enabled) {
+    message.textContent = 'Sincronizzazione USB automatica disabilitata.';
+  } else if (sync.running) {
+    if (sync.total == null) {
+      message.textContent = 'Sincronizzazione USB: ricerca delle clip…';
+      bar.removeAttribute('value');
+    } else {
+      const current = sync.current?.camera ? ` · ${sync.current.camera}` : '';
+      const phase = { download: 'Download', frames: 'Generazione anteprime', checking: 'Verifica' }[sync.phase] || 'Sincronizzazione';
+      const errors = sync.failed || sync.manifest_errors
+        ? ` · Errori: ${sync.failed + sync.manifest_errors}` : '';
+      message.textContent = `${phase}${current} · ${sync.completed}/${sync.total} clip esaminate · ${sync.downloaded} scaricate${errors}`;
+      bar.max = Math.max(1, sync.total);
+      bar.value = sync.completed;
+    }
+  } else if (sync.phase === 'error') {
+    message.textContent = `Sincronizzazione USB terminata con errori (${sync.failed} clip, ${sync.manifest_errors} Sync Module). Verifica i log.`;
+  } else if (sync.phase === 'interrupted') {
+    message.textContent = 'Sincronizzazione USB interrotta.';
+  } else if (sync.phase === 'done') {
+    message.textContent = `Sincronizzazione USB completata: ${sync.completed} clip esaminate, ${sync.downloaded} scaricate.`;
+  } else {
+    message.textContent = 'Sincronizzazione USB in attesa.';
+  }
+}
+
+function applyClipChanges(changes) {
+  const clips = new Map(state.clips.map((clip) => [clip.id, clip]));
+  const changed = new Set();
+  let structureChanged = false;
+  const days = Number($('#clip-days').value);
+  for (const change of changes) {
+    const previous = clips.get(change.id);
+    if (change.kind === 'remove') {
+      if (previous) {
+        clips.delete(change.id);
+        state.selected.delete(change.id);
+        structureChanged = true;
+      }
+      continue;
+    }
+    if (change.kind === 'patch' && !previous) continue;
+    const next = change.kind === 'upsert'
+      ? { ...previous, ...change.clip }
+      : { ...previous, ...change.fields };
+    const timestamp = Date.parse(next.created_at);
+    if (days && Number.isFinite(timestamp) && timestamp < Date.now() - days * 86400000) {
+      if (previous) {
+        clips.delete(change.id);
+        state.selected.delete(change.id);
+        structureChanged = true;
+      }
+      continue;
+    }
+    if (!previous || JSON.stringify(previous) !== JSON.stringify(next)) {
+      clips.set(change.id, next);
+      changed.add(change.id);
+      if (!previous || previous.camera !== next.camera || previous.created_at !== next.created_at) structureChanged = true;
+    }
+  }
+  if (!changed.size && !structureChanged) return;
+  state.clips = [...clips.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  if (structureChanged) {
+    renderCameraFilter();
+    renderClips();
+  } else {
+    const cards = new Map([...$('#clip-grid').querySelectorAll('.clip')].map((card) => [card.dataset.clipId, card]));
+    for (const id of changed) {
+      const card = cards.get(id);
+      if (card) {
+        const scrollLeft = card.querySelector('.clip-frames').scrollLeft;
+        const replacement = clipCard(clips.get(id));
+        card.replaceWith(replacement);
+        replacement.querySelector('.clip-frames').scrollLeft = scrollLeft;
+      }
+    }
+    updateSelection();
+    renderClipStats();
+  }
+}
+
+async function pollSync(version, cursor, instance, pending) {
+  if (version !== clipLoadVersion || state.view !== 'clips') return;
+  try {
+    const sync = await api(`/api/sync-progress?after=${cursor}&instance=${encodeURIComponent(instance)}`);
+    if (version !== clipLoadVersion || state.view !== 'clips') return;
+    if (sync.reset) {
+      await loadClips();
+      return;
+    }
+    renderSyncProgress(sync);
+    if (pending.buffering) {
+      pending.changes.push(...sync.changes);
+      if (pending.changes.length > 4096) {
+        await loadClips();
+        return;
+      }
+    }
+    applyClipChanges(sync.changes);
+    cursor = sync.revision;
+    instance = sync.instance;
+  } catch (err) {
+    if (version !== clipLoadVersion || state.view !== 'clips') return;
+    $('#sync-message').textContent = `Aggiornamento sincronizzazione non disponibile: ${err.message}`;
+    $('#sync-progress').hidden = true;
+  }
+  if (version === clipLoadVersion && state.view === 'clips') {
+    syncTimer = setTimeout(() => pollSync(version, cursor, instance, pending), 2000);
+  }
+}
+
 function renderCameraFilter() {
   const select = $('#clip-camera');
   const current = select.value;
@@ -222,16 +483,100 @@ function renderCameraFilter() {
 }
 
 async function loadClips() {
+  stopClipPolling();
+  const version = clipLoadVersion;
   const grid = $('#clip-grid');
+  const days = $('#clip-days').value;
+  state.clips = [];
+  state.selected.clear();
+  state.clipStatsReady = false;
+  state.clipSources = { local: 'loading', cloud: 'loading', usb: 'loading' };
+  renderClipSourceStatus();
+  $('#clip-stats').textContent = 'Caricamento statistiche…';
   grid.replaceChildren(el('div', { className: 'empty', textContent: 'Caricamento clip…' }));
+  const pending = { buffering: true, changes: [] };
+  let localBaseline = null;
+  let expectedInstance = null;
+  const loadSource = async (source) => {
+    try {
+      const result = await api(`/api/clips/${source}?days=${days}`);
+      if (version !== clipLoadVersion || state.view !== 'clips') return;
+      if (expectedInstance && result.instance !== expectedInstance) {
+        await loadClips();
+        return;
+      }
+      const clips = result.clips;
+      if (source === 'local') localBaseline = result;
+      const existing = new Map(state.clips.map((clip) => [clip.id, clip]));
+      const changes = clips.map((clip) => {
+        const previous = existing.get(clip.id);
+        if (source === 'local' && previous) {
+          clip = { ...clip, remote: previous.remote, camera: previous.camera, created_at: previous.created_at };
+        }
+        return { kind: 'upsert', id: clip.id, clip };
+      });
+      state.clipSources[source] = 'done';
+      state.clipStatsReady = true;
+      applyClipChanges(changes);
+      applyClipChanges(pending.changes.filter((change) => change.revision > result.revision));
+      renderCameraFilter();
+      renderClips();
+    } catch (err) {
+      if (version !== clipLoadVersion || state.view !== 'clips') return;
+      state.clipSources[source] = `error:${err.message}`;
+      state.clipStatsReady = true;
+      renderClips();
+    }
+    renderClipSourceStatus();
+  };
+  const syncRequest = api('/api/sync-progress');
+  const localRequest = loadSource('local');
   try {
-    state.clips = await api(`/api/clips?days=${$('#clip-days').value}`);
-    state.selected.clear();
-    renderCameraFilter();
-    renderClips();
+    let sync;
+    try {
+      sync = await syncRequest;
+    } catch (err) {
+      if (version !== clipLoadVersion || state.view !== 'clips') return;
+      $('#sync-message').textContent = `Aggiornamento sincronizzazione non disponibile: ${err.message}`;
+      $('#sync-progress').hidden = true;
+      syncTimer = setTimeout(() => {
+        if (state.view === 'clips' && !$('#view-clips').hidden) loadClips();
+      }, 5000);
+    }
+    if (version !== clipLoadVersion || state.view !== 'clips') return;
+    if (sync) {
+      expectedInstance = sync.instance;
+      renderSyncProgress(sync);
+      const baseline = localBaseline || sync;
+      pollSync(version, baseline.revision, baseline.instance, pending);
+    }
+    await Promise.all([localRequest, loadSource('cloud'), loadSource('usb')]);
+    pending.buffering = false;
+    pending.changes = [];
   } catch (err) {
+    if (version !== clipLoadVersion || state.view !== 'clips') return;
+    stopClipPolling();
     grid.replaceChildren(el('div', { className: 'empty', textContent: err.message }));
+    $('#clip-stats').textContent = 'Statistiche non disponibili.';
+    $('#sync-message').textContent = `Aggiornamento sincronizzazione non disponibile: ${err.message}`;
+    $('#sync-progress').hidden = true;
+    syncTimer = setTimeout(() => {
+      if (state.view === 'clips' && !$('#view-clips').hidden) loadClips();
+    }, 5000);
   }
+}
+
+function renderClipSourceStatus() {
+  const labels = { local: 'archivio locale', cloud: 'cloud', usb: 'Sync Module' };
+  const loading = Object.entries(state.clipSources)
+    .filter(([, value]) => value === 'loading').map(([source]) => labels[source]);
+  const errors = Object.entries(state.clipSources)
+    .filter(([, value]) => value.startsWith('error:'))
+    .map(([source, value]) => `${labels[source]}: ${value.slice(6)}`);
+  $('#clip-source-status').textContent = [
+    loading.length ? `Aggiornamento: ${loading.join(', ')}…` : '',
+    errors.length ? `Aggiornamento non riuscito (${errors.join('; ')}). Usa Aggiorna per riprovare.` : '',
+  ].filter(Boolean).join(' ');
 }
 
 const visibleClips = () => {
@@ -239,26 +584,96 @@ const visibleClips = () => {
   return state.clips.filter((c) => !cam || c.camera === cam);
 };
 
+function formatBytes(bytes) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit++;
+  }
+  return `${new Intl.NumberFormat('it-IT', { maximumFractionDigits: unit ? 1 : 0 }).format(bytes)} ${units[unit]}`;
+}
+
+function renderClipStats() {
+  const clips = visibleClips();
+  const cloud = clips.filter((c) => c.source === 'cloud');
+  const usb = clips.filter((c) => c.source === 'local');
+  const onlineUsb = usb.filter((c) => c.remote === true).length;
+  const unknownUsb = usb.filter((c) => c.remote !== true && c.remote !== false).length;
+  const cloudDownloaded = cloud.filter((c) => c.downloaded === true).length;
+  const usbDownloaded = usb.filter((c) => c.downloaded === true).length;
+  const incomplete = Object.values(state.clipSources).some((status) => status !== 'done');
+  const partial = incomplete || clips.some((c) => typeof c.downloaded !== 'boolean' || !Number.isFinite(c.local_bytes));
+  const onlinePartial = state.clipSources.cloud !== 'done' || state.clipSources.usb !== 'done'
+    || unknownUsb > 0 || state.usbManifestErrors > 0;
+  const bytes = clips.reduce((sum, c) => sum + (Number.isFinite(c.local_bytes) ? c.local_bytes : 0), 0);
+  const root = $('#clip-stats');
+  root.replaceChildren(
+    el('span', { textContent: 'Clip caricate (filtri attivi):' }),
+    el('span', {}, `Online: ${onlinePartial ? 'almeno ' : ''}`, el('strong', { textContent: String(cloud.length + onlineUsb) }),
+      ` (cloud ${cloud.length}, USB ${onlineUsb})${onlinePartial ? ` · USB non verificabili${unknownUsb ? `: ${unknownUsb}` : ''}` : ''}`),
+    el('span', {}, 'Scaricate: ', el('strong', { textContent: String(cloudDownloaded + usbDownloaded) }),
+      ` (cloud ${cloudDownloaded}, USB ${usbDownloaded})${partial ? ' · dati parziali' : ''}`),
+    el('span', { title: 'Dimensione dei file completati: video, anteprime e metadati delle clip filtrate.' },
+      'Spazio locale: ', el('strong', { textContent: formatBytes(bytes) }), partial ? ' (parziale)' : ''),
+  );
+}
+
 function renderClips() {
   const grid = $('#clip-grid');
   const clips = visibleClips();
+  const positions = new Map([...grid.querySelectorAll('.clip')].map((card) =>
+    [card.dataset.clipId, card.querySelector('.clip-frames').scrollLeft]));
   grid.replaceChildren(...clips.map(clipCard));
-  if (!clips.length) grid.append(el('div', { className: 'empty', textContent: 'Nessuna clip nel periodo selezionato.' }));
+  for (const card of grid.querySelectorAll('.clip')) {
+    card.querySelector('.clip-frames').scrollLeft = positions.get(card.dataset.clipId) || 0;
+  }
+  if (!clips.length) {
+    const statuses = Object.values(state.clipSources);
+    grid.append(el('div', { className: 'empty', textContent: statuses.includes('loading')
+      ? 'Ricerca delle clip in corso…' : statuses.some((status) => status.startsWith('error:'))
+        ? 'Nessuna clip disponibile tra le fonti caricate.' : 'Nessuna clip nel periodo selezionato.' }));
+  }
   updateSelection();
+  renderClipStats();
 }
 
 function clipCard(clip) {
   const check = el('input', { type: 'checkbox', checked: state.selected.has(clip.id), ariaLabel: 'Seleziona clip' });
-  const thumb = el('button', { className: 'thumb', title: 'Riproduci' },
+  const thumb = el('button', { className: 'clip-frames', title: 'Riproduci', ariaLabel: `Riproduci ${clip.camera}` },
     el('span', { className: 'play', textContent: '▶ Riproduci' }));
-  if (clip.has_thumb) thumb.prepend(el('img', { alt: '', loading: 'lazy', src: `/api/clips/${clip.id}/thumbnail` }));
+  if (state.frames && clip.source === 'local' && clip.synced && clip.frame_error && !clip.frames_ready) {
+    thumb.append(el('span', { className: 'frame-placeholder', textContent: 'Anteprime non disponibili; riprova più tardi.' }));
+  } else if (state.frames && (clip.source !== 'local' || clip.synced)) {
+    thumb.classList.add('has-frames');
+    for (let i = 0; i < 4; i++) {
+      const img = el('img', { alt: '', loading: 'lazy', src: `/api/clips/${clip.id}/frames/${i}` });
+      img.addEventListener('error', () => {
+        const loading = thumb.querySelector('.frame-loading');
+        if (loading) loading.textContent = 'Anteprime non disponibili; riprova più tardi.';
+      });
+      thumb.append(img);
+    }
+    if (clip.source === 'local' && !clip.frames_ready) {
+      thumb.append(el('span', { className: 'frame-loading', textContent: 'Generazione anteprime…' }));
+    }
+  } else {
+    thumb.append(el('span', { className: 'frame-placeholder', textContent: !state.frames
+      ? 'Anteprime non disponibili: installa ffmpeg e ffprobe'
+      : 'Anteprime disponibili dopo la sincronizzazione' }));
+  }
   thumb.addEventListener('click', () => openClip(clip));
 
   const card = el('div', { className: 'card clip' }, check, thumb,
     el('div', { className: 'clip-body' },
       el('strong', { textContent: clip.camera }),
-      el('span', { className: 'muted', textContent: fmtDate(clip.created_at) })));
-  if (clip.source === 'local') card.append(el('span', { className: 'pill src', textContent: 'USB' }));
+      el('span', { className: 'muted', textContent: fmtDate(clip.created_at) }),
+      el('span', { className: 'pill', textContent: clip.source === 'local'
+        ? (clip.remote === false ? 'Solo copia locale' : clip.remote === null
+          ? (state.clipSources.usb === 'loading' ? 'USB · Verifica in corso' : 'USB non verificabile')
+          : clip.synced ? 'USB · Copia locale' : 'USB · Da sincronizzare')
+        : 'Cloud' })));
+  card.dataset.clipId = clip.id;
   card.classList.toggle('selected', check.checked);
   check.addEventListener('change', () => {
     if (check.checked) state.selected.add(clip.id); else state.selected.delete(clip.id);
@@ -270,24 +685,43 @@ function clipCard(clip) {
 
 function updateSelection() {
   const n = state.selected.size;
+  const selected = state.clips.filter((c) => state.selected.has(c.id));
   const btn = $('#delete-selected');
-  btn.disabled = n === 0;
-  btn.textContent = n ? `Elimina selezionate (${n})` : 'Elimina selezionate';
+  btn.disabled = n === 0 || selected.some((c) => c.source === 'local' && c.remote !== true);
+  const usbBtn = $('#delete-usb-selected');
+  usbBtn.disabled = n === 0 || selected.some((c) => c.source !== 'local');
+  usbBtn.textContent = n ? `Elimina USB e copie locali (${n})` : 'Elimina USB e copie locali';
   const visible = visibleClips();
   $('#select-all').textContent = visible.length && visible.every((c) => state.selected.has(c.id))
     ? 'Deseleziona tutte' : 'Seleziona tutte';
 }
 
+async function deleteUsbCopies(ids) {
+  const msg = ids.length === 1
+    ? 'Eliminare definitivamente questa clip dal Sync Module e la sua copia locale, incluse le anteprime?'
+    : `Eliminare definitivamente ${ids.length} clip dal Sync Module e le relative copie locali, incluse le anteprime?`;
+  if (!confirm(msg)) return false;
+  const result = await api('/api/clips/delete-usb', { ids });
+  await loadClips();
+  if (result.failed.length) {
+    const detail = Object.values(result.errors || {})[0] || 'Verifica i log del server.';
+    toast(`${result.failed.length} clip non eliminate completamente. ${detail}`, true);
+  } else {
+    toast(result.deleted.length === 1 ? 'Clip e copia locale eliminate.' : `${result.deleted.length} clip e copie locali eliminate.`);
+  }
+  return result.failed.length === 0;
+}
+
 async function deleteClips(ids) {
   const msg = ids.length === 1
-    ? 'Eliminare definitivamente questa clip dal tuo account Blink?'
-    : `Eliminare definitivamente ${ids.length} clip dal tuo account Blink?`;
+    ? 'Eliminare questa clip da Blink? Le copie USB locali già sincronizzate saranno conservate.'
+    : `Eliminare ${ids.length} clip da Blink? Le copie USB locali già sincronizzate saranno conservate.`;
   if (!confirm(msg)) return false;
   const result = await api('/api/clips/delete', { ids });
-  state.clips = state.clips.filter((c) => !result.deleted.includes(c.id));
   for (const id of result.deleted) state.selected.delete(id);
-  renderClips();
+  await loadClips();
   if (result.failed.length) toast(`${result.failed.length} clip non eliminate: Blink ha rifiutato la richiesta.`, true);
+  else if (Object.keys(result.warnings || {}).length) toast(Object.values(result.warnings)[0], true);
   else toast(result.deleted.length === 1 ? 'Clip eliminata.' : `${result.deleted.length} clip eliminate.`);
   return result.failed.length === 0;
 }
@@ -301,10 +735,14 @@ $('#select-all').addEventListener('click', () => {
   for (const c of visible) all ? state.selected.delete(c.id) : state.selected.add(c.id);
   renderClips();
 });
-$('#delete-selected').addEventListener('click', (e) => run(e.target, async () => {
-  await deleteClips([...state.selected]);
+$('#delete-selected').addEventListener('click', async (e) => {
+  await run(e.target, () => deleteClips([...state.selected]));
   updateSelection();
-}));
+});
+$('#delete-usb-selected').addEventListener('click', async (e) => {
+  await run(e.target, () => deleteUsbCopies([...state.selected]));
+  updateSelection();
+});
 
 // ---------- riproduzione ----------
 
@@ -317,7 +755,9 @@ function openPlayer(title, current) {
   $('#player-status').textContent = '';
   $('#player-restart').hidden = true;
   $('#player-download').hidden = current.kind !== 'clip';
-  $('#player-delete').hidden = current.kind !== 'clip';
+  $('#player-delete').hidden = current.kind !== 'clip'
+    || (current.clip.source === 'local' && current.clip.remote !== true);
+  $('#player-delete-usb').hidden = current.kind !== 'clip' || current.clip.source !== 'local';
   if (!player.open) player.showModal();
 }
 
@@ -330,7 +770,7 @@ function stopVideo() {
 function openClip(clip) {
   const name = `${clip.camera} ${fmtDate(clip.created_at)}`;
   openPlayer(name, { kind: 'clip', clip });
-  $('#player-status').textContent = clip.source === 'local' ? 'Recupero dal Sync Module, può richiedere qualche secondo…' : '';
+  $('#player-status').textContent = clip.source === 'local' && !clip.synced ? 'Recupero dal Sync Module, può richiedere qualche secondo…' : '';
   const link = $('#player-download');
   link.href = `/api/clips/${clip.id}/video?name=${encodeURIComponent(`${clip.camera}_${(clip.created_at || '').slice(0, 19)}`)}`;
   video.src = `/api/clips/${clip.id}/video`;
@@ -374,10 +814,35 @@ $('#player-delete').addEventListener('click', (e) => run(e.target, async () => {
   if (await deleteClips([clip.id])) player.close();
   else if (state.clips.some((c) => c.id === clip.id)) openClip(clip);
 }));
+$('#player-delete-usb').addEventListener('click', (e) => run(e.target, async () => {
+  const { clip } = state.current;
+  stopVideo();
+  if (await deleteUsbCopies([clip.id])) player.close();
+  else if (state.clips.some((c) => c.id === clip.id)) openClip(clip);
+}));
 $('#player-close').addEventListener('click', () => player.close());
 player.addEventListener('close', () => { stopVideo(); state.current = null; });
 player.addEventListener('click', (e) => { if (e.target === player) player.close(); });
 
 // ---------- avvio ----------
 
-loadStatus().catch((err) => toast(err.message, true));
+let installPrompt;
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  $('#install-app').hidden = false;
+});
+window.addEventListener('appinstalled', () => {
+  installPrompt = null;
+  $('#install-app').hidden = true;
+});
+$('#install-app').addEventListener('click', (e) => run(e.target, async () => {
+  if (!installPrompt) return;
+  await installPrompt.prompt();
+  installPrompt = null;
+  $('#install-app').hidden = true;
+}));
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register('/service-worker.js').catch((err) => console.error('Service worker non disponibile:', err));
+}
+loadStatus().catch((err) => { showOffline(); toast(err.message, true); });

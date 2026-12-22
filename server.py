@@ -1,7 +1,9 @@
 """Blink Web: interfaccia web locale per le telecamere Amazon Blink.
 
 Avvio:  .venv\\Scripts\\python server.py [--host 127.0.0.1] [--port 8765] [--open] [--demo]
-Ambiente: BLINK_UI_PASSWORD (password dell'app), BLINK_UI_HOST, BLINK_UI_PORT, BLINK_UI_DATA
+Ambiente: BLINK_UI_PASSWORD, BLINK_UI_HOST, BLINK_UI_PORT, BLINK_UI_DATA,
+BLINK_UI_SYNC_INTERVAL (minuti, 0 disabilita la sincronizzazione automatica),
+BLINK_UI_WEBAUTHN_ORIGIN (origine HTTPS dell'app)
 """
 
 import argparse
@@ -19,15 +21,19 @@ import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from blink_backend import BackendError, BlinkBackend
+from clip_archive import ClipArchive
 from demo_backend import DemoBackend
+from passkeys import PasskeyStore
+from sync_progress import SyncProgress
 
 ROOT = Path(__file__).parent
 DATA_DIR = Path(os.environ.get("BLINK_UI_DATA") or ROOT / "data")
@@ -47,6 +53,63 @@ backend: BlinkBackend | DemoBackend = None
 live_errors: dict[str, str] = {}
 session_key = b""
 failures: list[float] = []
+sync_wakeup = asyncio.Event()
+archive: ClipArchive = None
+sync_progress: SyncProgress = None
+passkeys: PasskeyStore | None = None
+PASSKEY_CHALLENGE = "blink_webauthn_challenge"
+
+
+def sync_interval_minutes() -> int:
+    value = os.environ.get("BLINK_UI_SYNC_INTERVAL", "15")
+    try:
+        if not re.fullmatch(r"[0-9]+", value):
+            raise ValueError
+        minutes = int(value)
+        if minutes > sys.maxsize // 60:
+            raise ValueError
+    except ValueError:
+        raise ValueError(
+            "BLINK_UI_SYNC_INTERVAL deve essere un numero intero non negativo di minuti."
+        ) from None
+    return minutes
+
+
+async def sync_loop(interval_minutes: int):
+    while True:
+        started = time.monotonic()
+        if backend.state == "ready":
+            log.info("Sincronizzazione USB avviata.")
+            if sync_progress:
+                sync_progress.start()
+            try:
+                completed = await backend.sync_usb()
+            except asyncio.CancelledError:
+                log.info("Sincronizzazione USB interrotta per arresto del server.")
+                if sync_progress:
+                    sync_progress.finish("interrupted")
+                raise
+            except Exception:
+                log.exception("Sincronizzazione USB non riuscita")
+                if sync_progress:
+                    sync_progress.finish("error")
+            else:
+                if sync_progress:
+                    phase = "interrupted" if completed is False else (
+                        "error" if sync_progress.failed or sync_progress.manifest_errors else "done"
+                    )
+                    sync_progress.finish(phase)
+                log.info("Sincronizzazione USB terminata in %.1f secondi.", time.monotonic() - started)
+        else:
+            log.info("Sincronizzazione USB rinviata: account Blink non collegato.")
+        try:
+            await asyncio.wait_for(
+                sync_wakeup.wait(),
+                timeout=max(0, interval_minutes * 60 - (time.monotonic() - started)),
+            )
+            sync_wakeup.clear()
+        except asyncio.TimeoutError:
+            pass
 
 
 def sign(expiry: int) -> str:
@@ -65,7 +128,8 @@ def authed(request: Request) -> bool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global backend, session_key
+    global backend, session_key, archive, sync_progress, passkeys
+    interval_minutes = sync_interval_minutes()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if PASSWORD:
         key_file = DATA_DIR / "session.key"
@@ -73,13 +137,34 @@ async def lifespan(app: FastAPI):
             key_file.write_bytes(secrets.token_bytes(32))
         # la chiave dipende dalla password: cambiandola, le sessioni aperte decadono
         session_key = hashlib.sha256(key_file.read_bytes() + PASSWORD.encode()).digest()
-    backend = DemoBackend(DATA_DIR, FFMPEG) if DEMO else BlinkBackend(DATA_DIR)
+    origin = os.environ.get("BLINK_UI_WEBAUTHN_ORIGIN", "").strip()
+    if origin and not PASSWORD:
+        raise ValueError("BLINK_UI_WEBAUTHN_ORIGIN richiede BLINK_UI_PASSWORD.")
+    passkeys = PasskeyStore(DATA_DIR, origin) if origin else None
+    archive = ClipArchive(DATA_DIR, FFMPEG)
+    sync_progress = SyncProgress(interval_minutes)
+    backend = (DemoBackend(DATA_DIR, FFMPEG, archive, sync_progress) if DEMO
+               else BlinkBackend(DATA_DIR, archive, sync_progress))
     for f in (DATA_DIR / "cache").glob("*.mp4"):
         if time.time() - f.stat().st_mtime > CACHE_MAX_AGE:
             f.unlink(missing_ok=True)
+    for f in (DATA_DIR / "cache" / "frames").glob("*.jpg"):
+        if time.time() - f.stat().st_mtime > CACHE_MAX_AGE:
+            f.unlink(missing_ok=True)
     await backend.startup()
-    yield
-    await backend.close()
+    sync_wakeup.clear()
+    if interval_minutes:
+        log.info("Job USB abilitato: intervallo %d minuti.", interval_minutes)
+    else:
+        log.info("Job USB disabilitato (BLINK_UI_SYNC_INTERVAL=0).")
+    task = asyncio.create_task(sync_loop(interval_minutes)) if interval_minutes else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await backend.close()
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -95,12 +180,14 @@ async def guard(request: Request, call_next):
     """Le API richiedono prima la password dell'app, poi una sessione Blink attiva."""
     path = request.url.path
     if path.startswith("/api/"):
-        if path not in ("/api/status", "/api/unlock", "/api/lock") and not authed(request):
+        open_app = ("/api/status", "/api/unlock", "/api/lock",
+                    "/api/passkeys/auth/options", "/api/passkeys/auth/verify")
+        if path not in open_app and not authed(request):
             return JSONResponse(
                 {"error": "Password dell'app richiesta.", "locked": True}, status_code=401
             )
         blink_open = ("/api/status", "/api/unlock", "/api/lock", "/api/login", "/api/2fa", "/api/logout")
-        if path not in blink_open and backend.state != "ready":
+        if path not in blink_open and not path.startswith("/api/passkeys") and backend.state != "ready":
             return JSONResponse({"error": "Accesso a Blink richiesto."}, status_code=401)
     try:
         return await call_next(request)
@@ -138,30 +225,52 @@ class Password(BaseModel):
     password: str
 
 
+class PasskeyRegistration(BaseModel):
+    password: str
+    name: str = Field(min_length=1, max_length=60)
+
+
+class PasskeyCredential(BaseModel):
+    credential: dict[str, Any]
+
+
+class PasskeyDeletion(BaseModel):
+    password: str
+    id: str = Field(min_length=1, max_length=2048)
+
+
 @app.get("/api/status")
 async def status(request: Request):
     if not authed(request):
-        return {"locked": True, "demo": DEMO}
+        return {"locked": True, "demo": DEMO, "protected": bool(PASSWORD), "passkeys": bool(passkeys)}
     return {
         "locked": False,
         "protected": bool(PASSWORD),
         "state": backend.state,
         "demo": DEMO,
         "live": bool(FFMPEG),
+        "frames": bool(FFMPEG and archive.ffprobe),
+        "passkeys": bool(passkeys),
     }
 
 
-@app.post("/api/unlock")
-async def unlock(body: Password, request: Request):
+def check_unlock_rate():
     now = time.time()
     failures[:] = [t for t in failures if now - t < FAILURE_WINDOW]
     if len(failures) >= MAX_FAILURES:
         raise BackendError("Troppi tentativi errati: riprova tra qualche minuto.", 429)
-    if not PASSWORD or not hmac.compare_digest(body.password.encode(), PASSWORD.encode()):
-        failures.append(now)
+
+
+def check_app_password(password: str, request: Request):
+    check_unlock_rate()
+    if not PASSWORD or not hmac.compare_digest(password.encode(), PASSWORD.encode()):
+        failures.append(time.time())
         log.warning("Password dell'app errata da %s", request.client.host if request.client else "?")
         raise BackendError("Password errata.", 401)
-    expiry = int(now) + SESSION_DAYS * 86400
+
+
+def session_response(request: Request, secure: bool | None = None):
+    expiry = int(time.time()) + SESSION_DAYS * 86400
     response = JSONResponse({"ok": True})
     response.set_cookie(
         COOKIE,
@@ -169,9 +278,15 @@ async def unlock(body: Password, request: Request):
         max_age=SESSION_DAYS * 86400,
         httponly=True,
         samesite="strict",
-        secure=request.url.scheme == "https",
+        secure=request.url.scheme == "https" if secure is None else secure,
     )
     return response
+
+
+@app.post("/api/unlock")
+async def unlock(body: Password, request: Request):
+    check_app_password(body.password, request)
+    return session_response(request)
 
 
 @app.post("/api/lock")
@@ -181,15 +296,104 @@ async def lock():
     return response
 
 
+def require_passkeys(request: Request, check_origin: bool = True) -> PasskeyStore:
+    if passkeys is None:
+        raise BackendError("Passkey non configurate sul server.", 404)
+    if check_origin and request.headers.get("origin") != passkeys.origin:
+        raise BackendError("Origine non autorizzata per le passkey.", 403)
+    return passkeys
+
+
+def challenge_response(options: dict, token: str, store: PasskeyStore):
+    response = JSONResponse(options, headers={"Cache-Control": "no-store"})
+    response.set_cookie(
+        PASSKEY_CHALLENGE, token, max_age=120, httponly=True, samesite="strict",
+        secure=store.origin.startswith("https://"), path="/api/passkeys",
+    )
+    return response
+
+
+def clear_passkey_challenge(response: JSONResponse, store: PasskeyStore):
+    response.delete_cookie(
+        PASSKEY_CHALLENGE, path="/api/passkeys", httponly=True, samesite="strict",
+        secure=store.origin.startswith("https://"),
+    )
+
+
+@app.get("/api/passkeys")
+async def list_passkeys(request: Request):
+    store = require_passkeys(request, check_origin=False)
+    return JSONResponse({"credentials": store.listed_credentials()}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/passkeys/register/options")
+async def passkey_register_options(body: PasskeyRegistration, request: Request):
+    store = require_passkeys(request)
+    check_app_password(body.password, request)
+    name = body.name.strip()
+    if not name:
+        raise BackendError("Inserisci un nome per la passkey.", 400)
+    options, token = store.registration_options(name, request.cookies.get(COOKIE, ""))
+    return challenge_response(options, token, store)
+
+
+@app.post("/api/passkeys/register/verify")
+async def passkey_register_verify(body: PasskeyCredential, request: Request):
+    store = require_passkeys(request)
+    store.register(request.cookies.get(PASSKEY_CHALLENGE, ""),
+                   request.cookies.get(COOKIE, ""), body.credential)
+    log.info("Passkey registrata.")
+    response = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    clear_passkey_challenge(response, store)
+    return response
+
+
+@app.post("/api/passkeys/auth/options")
+async def passkey_auth_options(request: Request):
+    store = require_passkeys(request)
+    check_unlock_rate()
+    options, token = store.authentication_options()
+    return challenge_response(options, token, store)
+
+
+@app.post("/api/passkeys/auth/verify")
+async def passkey_auth_verify(body: PasskeyCredential, request: Request):
+    store = require_passkeys(request)
+    check_unlock_rate()
+    try:
+        store.authenticate(request.cookies.get(PASSKEY_CHALLENGE, ""), body.credential)
+    except BackendError as err:
+        if err.status == 401:
+            failures.append(time.time())
+        raise
+    response = session_response(request, secure=store.origin.startswith("https://"))
+    response.headers["Cache-Control"] = "no-store"
+    clear_passkey_challenge(response, store)
+    return response
+
+
+@app.post("/api/passkeys/delete")
+async def delete_passkey(body: PasskeyDeletion, request: Request):
+    store = require_passkeys(request)
+    check_app_password(body.password, request)
+    store.delete(body.id)
+    log.info("Passkey rimossa.")
+    return {"ok": True}
+
+
 @app.post("/api/login")
 async def login(body: Login):
     await backend.login(body.email.strip(), body.password)
+    if backend.state == "ready":
+        sync_wakeup.set()
     return {"state": backend.state}
 
 
 @app.post("/api/2fa")
 async def twofa(body: Code):
     await backend.verify(body.code.strip())
+    if backend.state == "ready":
+        sync_wakeup.set()
     return {"state": backend.state}
 
 
@@ -317,9 +521,50 @@ async def live_error(cam_id: str):
 # ---------- clip ----------
 
 
+def enrich_clips(clips):
+    for clip in clips:
+        clip.update(archive.local_info(clip["id"], backend.local_video(clip["id"])))
+        if clip["source"] == "local":
+            clip["frame_error"] = False
+    return clips
+
+
+def clip_days(days: int):
+    return 0 if days == 0 else max(1, min(days, 365))
+
+
 @app.get("/api/clips")
 async def clips(days: int = 7):
-    return await backend.clips(max(1, min(days, 365)))
+    return enrich_clips(await backend.clips(clip_days(days)))
+
+
+@app.get("/api/clips/local")
+async def local_clips(days: int = 7):
+    instance, revision = sync_progress.instance, sync_progress.revision
+    result = enrich_clips(await backend.archived_clips(clip_days(days)))
+    return JSONResponse({"clips": result, "instance": instance, "revision": revision},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/clips/cloud")
+async def cloud_clips(days: int = 7):
+    instance, revision = sync_progress.instance, sync_progress.revision
+    result = enrich_clips(await backend.cloud_clips(clip_days(days)))
+    return JSONResponse({"clips": result, "instance": instance, "revision": revision},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/clips/usb")
+async def usb_clips(days: int = 7):
+    instance, revision = sync_progress.instance, sync_progress.revision
+    result = enrich_clips(await backend.usb_clips_filtered(clip_days(days)))
+    return JSONResponse({"clips": result, "instance": instance, "revision": revision},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/sync-progress")
+async def get_sync_progress(after: int | None = None, instance: str | None = None):
+    return JSONResponse(sync_progress.snapshot(after, instance), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/clips/{clip_id}/thumbnail")
@@ -334,13 +579,59 @@ async def clip_thumbnail(clip_id: str):
 @app.get("/api/clips/{clip_id}/video")
 async def clip_video(clip_id: str, name: str = ""):
     path = await backend.clip_file(clip_id)
+    fields = archive.local_info(clip_id, path)
+    if path == archive.video(clip_id):
+        fields.update(synced=True, frame_error=False)
+    sync_progress.emit("patch", clip_id, fields=fields)
     filename = re.sub(r"[^\w.-]+", "_", name) + ".mp4" if name else None
     return FileResponse(path, media_type="video/mp4", filename=filename)
 
 
+@app.get("/api/clips/{clip_id}/frames/{index}")
+async def clip_frame(clip_id: str, index: int):
+    if not 0 <= index < 4:
+        raise BackendError("Anteprima non trovata.", 404)
+    path = await backend.clip_file(clip_id)
+    local = path == archive.video(clip_id)
+    fields = archive.local_info(clip_id, path)
+    if local:
+        fields["synced"] = True
+    sync_progress.emit("patch", clip_id, fields=fields)
+    had_frames = archive.frames_ready(clip_id)
+    try:
+        frames = await archive.frames(clip_id, path)
+    except BackendError:
+        fields = archive.local_info(clip_id, path)
+        if local:
+            fields["frame_error"] = True
+        sync_progress.emit("patch", clip_id, fields=fields)
+        raise
+    if not had_frames and path.is_file():
+        fields = archive.local_info(clip_id, path)
+        if local:
+            fields["frame_error"] = False
+        sync_progress.emit("patch", clip_id, fields=fields)
+    return FileResponse(frames[index], media_type="image/jpeg",
+                        headers={"Cache-Control": "private, max-age=86400"})
+
+
 @app.post("/api/clips/delete")
 async def delete_clips(body: Ids):
-    return await backend.delete_clips(body.ids)
+    result = await backend.delete_clips(body.ids)
+    for cid in result["deleted"]:
+        if cid.startswith("l") and archive.video(cid).is_file():
+            sync_progress.emit("patch", cid, fields={"remote": False, "synced": True})
+        else:
+            sync_progress.emit("remove", cid)
+    return result
+
+
+@app.post("/api/clips/delete-usb")
+async def delete_usb_copies(body: Ids):
+    result = await backend.delete_usb_copies(body.ids)
+    for cid in result["deleted"]:
+        sync_progress.emit("remove", cid)
+    return result
 
 
 app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="static")

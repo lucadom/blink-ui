@@ -3,7 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#181c22">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Blink Web</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,6 +19,8 @@
       <button data-view="clips" class="tab">Clip</button>
     </nav>
     <button id="logout" class="ghost" title="Rimuove dal server l'accesso all'account Blink">Scollega Blink</button>
+    <button id="install-app" class="ghost" hidden>Installa app</button>
+    <button id="passkeys-settings" class="ghost" hidden>Passkey</button>
     <button id="lock" class="ghost" hidden>Esci</button>
   </header>
 
@@ -25,6 +32,7 @@
         <p class="muted">Inserisci la password di questa app (non quella dell'account Blink).</p>
         <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
         <button class="primary">Entra</button>
+        <button type="button" id="passkey-unlock" class="ghost" hidden>Sblocca con passkey</button>
       </form>
       <form id="login-form" class="card form" hidden>
         <h1>Accedi a Blink</h1>
@@ -32,6 +40,7 @@
         <label>Email <input type="email" name="email" autocomplete="username" required></label>
         <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
         <button class="primary">Accedi</button>
+        <button type="button" id="passkeys-login" class="ghost" hidden>Gestisci passkey dell'app</button>
       </form>
       <form id="twofa-form" class="card form" hidden>
         <h1>Codice di verifica</h1>
@@ -40,6 +49,14 @@
         <button class="primary">Verifica</button>
         <button type="button" id="twofa-back" class="ghost">Torna indietro</button>
       </form>
+    </section>
+
+    <section id="view-offline" class="center" hidden>
+      <div class="card form">
+        <h1>Server non raggiungibile</h1>
+        <p class="muted">Controlla la connessione: video e telecamere richiedono il server Blink Web.</p>
+        <button id="offline-retry" class="primary">Riprova</button>
+      </div>
     </section>
 
     <!-- Telecamere -->
@@ -62,13 +79,21 @@
           <option value="7" selected>Ultimi 7 giorni</option>
           <option value="30">Ultimi 30 giorni</option>
           <option value="365">Ultimo anno</option>
+          <option value="0">Tutte</option>
         </select>
         <button id="refresh-clips" class="ghost">Aggiorna</button>
         <span class="spacer"></span>
         <button id="select-all" class="ghost">Seleziona tutte</button>
-        <button id="delete-selected" class="danger" disabled>Elimina selezionate</button>
+        <button id="delete-selected" class="danger" disabled>Elimina da Blink</button>
+        <button id="delete-usb-selected" class="danger" disabled>Elimina USB e copie locali</button>
       </div>
-      <div id="clip-grid" class="grid"></div>
+      <div id="sync-status" class="sync-status" role="status" aria-live="polite">
+        <span id="sync-message">Stato sincronizzazione USB…</span>
+        <progress id="sync-progress" aria-label="Avanzamento sincronizzazione USB" hidden></progress>
+      </div>
+      <div id="clip-source-status" class="muted" role="status" aria-live="polite"></div>
+      <div id="clip-stats" class="clip-stats" aria-live="polite">Caricamento statistiche…</div>
+      <div id="clip-grid"></div>
     </section>
   </main>
 
@@ -84,7 +109,23 @@
       <span class="spacer"></span>
       <button id="player-restart" class="ghost" hidden>Riavvia diretta</button>
       <a id="player-download" class="button ghost" hidden>Scarica</a>
-      <button id="player-delete" class="danger" hidden>Elimina</button>
+      <button id="player-delete" class="danger" hidden>Elimina da Blink</button>
+      <button id="player-delete-usb" class="danger" hidden>Elimina USB e copia locale</button>
+    </div>
+  </dialog>
+
+  <dialog id="passkeys-dialog">
+    <div class="player-head">
+      <strong>Passkey dell'app</strong>
+      <button id="passkeys-close" class="ghost" aria-label="Chiudi">✕</button>
+    </div>
+    <div class="passkeys-body">
+      <p class="muted">Il dispositivo richiederà volto, impronta o PIN. La password dell'app resta disponibile.</p>
+      <p id="passkey-unsupported" class="muted" hidden>Questo browser o dispositivo non supporta la registrazione di passkey. Usa HTTPS e un dispositivo compatibile.</p>
+      <label>Password dell'app <input id="passkey-password" type="password" autocomplete="current-password"></label>
+      <label>Nome dispositivo <input id="passkey-name" maxlength="60" placeholder="Es. Telefono" value="Telefono"></label>
+      <button id="passkey-register" class="primary" type="button">Attiva passkey su questo dispositivo</button>
+      <div id="passkeys-list"></div>
     </div>
   </dialog>
 

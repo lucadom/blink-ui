@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-# ffmpeg serve solo per la diretta (conversione MPEG-TS -> MP4)
+# ffmpeg serve per la diretta e le anteprime delle clip
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py blink_backend.py demo_backend.py ./
+COPY server.py blink_backend.py demo_backend.py clip_archive.py sync_progress.py passkeys.py ./
 COPY static ./static
 
 # token Blink, chiave di sessione e cache delle clip: da montare come volume
